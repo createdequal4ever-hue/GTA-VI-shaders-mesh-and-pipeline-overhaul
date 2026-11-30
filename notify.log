@@ -1,0 +1,12 @@
+
+******** Loading object Skeleton'chr0010_Skeleton.chr0010_Skeleton' ********
+
+ERROR: Unable to read 1 bytes at pos=0xBD7
+FFileReader::Serialize: File=chr0010_Skeleton.uasset <- FArchive::ByteOrderSerialize <- UnPackage::SerializeFName: pos=00000BD7 <- FPropertyTag<< <- CTypeInfo::SerializeUnrealProps <- UObject::Serialize <- USkeleton::Serialize <- LoadObject: Skeleton'chr0010_Skeleton.chr0010_Skeleton', pos=BD7, ver=516/0 (unversioned), game=ue4.19 <- UObject::EndLoad <- Main: umodel_build=1590
+
+
+******** Loading object Skeleton'chr0050_Skeleton.chr0050_Skeleton' ********
+
+ERROR: Unable to read 1 bytes at pos=0xB5E
+FFileReader::Serialize: File=chr0050_Skeleton.uasset <- FArchive::ByteOrderSerialize <- UnPackage::SerializeFName: pos=00000B5E <- FPropertyTag<< <- CTypeInfo::SerializeUnrealProps <- UObject::Serialize <- USkeleton::Serialize <- LoadObject: Skeleton'chr0050_Skeleton.chr0050_Skeleton', pos=B5E, ver=516/0 (unversioned), game=ue4.19 <- UObject::EndLoad <- Main: umodel_build=1590
+
