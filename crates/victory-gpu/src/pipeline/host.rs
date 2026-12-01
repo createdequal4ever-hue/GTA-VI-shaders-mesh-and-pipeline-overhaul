@@ -1209,36 +1209,40 @@ fn synthetic_mesh_fallback_hlsl(
 ) -> String {
     let outs: &[victory_shader::emit::MeshFallbackOut] = outs.unwrap_or(&[]);
     let stride: u32 = outs.iter().map(|o| u32::from(o.cols)).sum::<u32>().max(4);
-    let mut struct_s = String::from("struct VOut {\n    float4 pos : SV_POSITION;\n");
+    let mut members = String::from("struct VOut {\n    float4 pos : SV_POSITION;\n");
     let mut assigns = String::new();
-    let mut cum: u32 = 0;
     let mut attr = 0u32;
     let mut wrote_pos = false;
     for o in outs {
-        let start = cum + u32::from(o.col);
-        cum += u32::from(o.cols);
-        let fs: Vec<String> = (0..u32::from(o.cols))
+        let start = u32::from(o.col);
+        let n = u32::from(o.cols);
+        let fs: Vec<String> = (0..n)
             .map(|k| format!("asfloat(Buf.Load((base + {}) * 4u))", start + k))
             .collect();
-        if o.kind == 3 && !wrote_pos {
-            wrote_pos = true;
-            assigns.push_str(&format!("o.pos = float4({});\n", fs.join(", ")));
-        } else if o.kind != 3 {
-            let n = u32::from(o.cols);
+        if o.kind == 3 {
+            if !wrote_pos {
+                wrote_pos = true;
+                assigns.push_str(&format!("o.pos = float4({});\n", fs.join(", ")));
+            }
+        } else {
             let (ty, init) = if n == 2 {
-                ("float2", format!("float2({},{})", fs[0], fs[1]))
+                ("float2", format!("float2({}, {})", fs[0], fs[1]))
             } else if n == 3 {
                 ("float3", format!("float3({},{},{})", fs[0], fs[1], fs[2]))
             } else {
                 ("float4", format!("float4({},{},{},{})", fs[0], fs[1], fs[2], fs[3]))
             };
-            struct_s.push_str(&format!("    {ty} tc{attr} : TEXCOORD{attr};\n"));
+            members.push_str(&format!("    {ty} tc{attr} : TEXCOORD{attr};\n"));
             assigns.push_str(&format!("o.tc{attr} = {init};\n"));
             attr += 1;
         }
     }
+    if outs.is_empty() || !wrote_pos {
+        return "RWByteAddressBuffer Buf : register(u0, space1);\nstruct VOut {\n    float4 pos : SV_POSITION;\n};\n    VOut main(uint vid : SV_VertexID) {\n        VOut o;\n        uint base = 4u + vid * 4u;\n        o.pos = float4(asfloat(Buf.Load((base + 0) * 4u)), asfloat(Buf.Load((base + 1) * 4u)), asfloat(Buf.Load((base + 2) * 4u)), asfloat(Buf.Load((base + 3) * 4u)));\n        return o;\n    }\n}\n".to_string();
+    }
+    members.push_str("};\n");
     format!(
-        "RWByteAddressBuffer Buf : register(u0, space1);\n{struct_s}\n    VOut main(uint vid : SV_VertexID) {{\n        VOut o;\n        uint base = 4u + vid * {stride}u;\n{assigns}        return o;\n    }}\n"
+        "RWByteAddressBuffer Buf : register(u0, space1);\n{members}    VOut main(uint vid : SV_VertexID) {{\n        VOut o;\n        uint base = 4u + vid * {stride}u;\n{assigns}        return o;\n    }}\n"
     )
 }
 
