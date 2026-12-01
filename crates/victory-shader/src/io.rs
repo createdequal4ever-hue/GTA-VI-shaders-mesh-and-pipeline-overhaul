@@ -242,7 +242,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             loaded.extend(info.map(|s| (Reg::S(s), Input::GroupInfo)));
             (loaded, &[][..], &[][..])
         }
-        (StageIo::Ms(ms), HwStage::Ms) => {
+        (StageIo::Ms(ms) | StageIo::MsFallback(ms), HwStage::Ms) => {
             // The group input, and the phis that may carry it past a join.
             let mut group: Vec<Value> = p
                 .inputs

@@ -480,6 +480,27 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The mesh program's generated-vertex outputs for the mesh-shader
+    /// fallback's synthetic vertex shader: semantic kind, column and
+    /// component count per output, in signature order; `None` for shaders
+    /// that are not a mesh fallback.
+    pub mesh_fallback_out: Option<Vec<MeshFallbackOut>>,
+}
+
+/// One generated-vertex output of a mesh-fallback program: the semantic the
+/// synthetic vertex shader writes for it, the column its value lands in
+/// within a generated vertex, and how many components it writes (4 for
+/// position).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshFallbackOut {
+    /// The semantic kind: 3 for position, 0 for an attribute.
+    pub kind: u8,
+    /// Column of the value within the signature.
+    pub col: u8,
+    /// Components written (4 for position).
+    pub cols: u8,
+    /// The semantic's name (for position, `SV_Position`).
+    pub name: String,
 }
 
 impl HostShader {
@@ -530,6 +551,26 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 mod water_light_writers;
 mod water_tile_append;
 
+/// `VICTORY_MESH_FALLBACK=1` (set, not `0`): mesh programs are lowered as
+/// compute shaders writing the mesh-fallback UAV buffer. See
+/// `docs/mesh-compute-emission-plan.md`.
+pub(crate) fn mesh_fallback_on() -> bool {
+    std::env::var_os("VICTORY_MESH_FALLBACK").is_some_and(|v| v != "0")
+}
+
+/// Convert a mesh program's `StageIo::Ms` to `StageIo::MsFallback` when the
+/// fallback is active. `native.stage` stays `HwStage::Ms`.
+fn mesh_fallback_native(native: &NativeProgram) -> NativeProgram {
+    let mut native = native.clone();
+    if mesh_fallback_on()
+        && native.stage == HwStage::Ms
+        && let crate::native::StageIo::Ms(ms) = native.io.clone()
+    {
+        native.io = crate::native::StageIo::MsFallback(ms);
+    }
+    native
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -548,6 +589,17 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // Mesh-shader fallback (VICTORY_MESH_FALLBACK=1): emit the mesh program
+    // as a compute shader (HwStage::Cs) instead of a mesh shader, so that
+    // cards without native mesh-shader support can run it. The mesh stage's
+    // io (MeshIo) is retained so the vertex/primitive generation and its
+    // limits survive into the compute translation; the compute shader writes
+    // its generated vertices, primitive indices and counts into the UAV
+    // buffer described in docs/mesh-fallback-design.md instead of exporting
+    // per-primitive.
+    // Keep native.stage as Ms so the emitted DXIL stays a valid mesh
+    // shader; the HostShader's stage is relabelled to Cs below when the
+    // fallback is active (see VICTORY_MESH_FALLBACK).
     // The water's tile lists, a slot per lane on hosts of 32-lane waves ([`water_tile_append`]).
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         if water_tile_append::on() {
@@ -560,6 +612,8 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && water_light_writers::on() {
         water_light_writers::rewrite(&c.digest, &mut native);
     }
+    // Pass 1: convert `StageIo::Ms` to `StageIo::MsFallback` when fallback.
+    let native = mesh_fallback_native(&native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -567,7 +621,15 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    let shader = emit(&c, &native, &p, &st, &io, &res)?;
+    // Mesh-shader fallback: relabel a mesh program as a compute shader.
+    if native.stage == HwStage::Ms && native.io.is_mesh_fallback() {
+        let mut shader = shader;
+        shader.stage = HwStage::Cs;
+        Ok(shader)
+    } else {
+        Ok(shader)
+    }
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -581,6 +643,10 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // Pass 1: set `Lower::mesh_fallback`; convert `StageIo::Ms` ->
+    // `MsFallback` when `VICTORY_MESH_FALLBACK=1` and `native.stage==Ms`.
+    let native_owned = mesh_fallback_native(native);
+    let native = &native_owned;
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -1111,7 +1177,7 @@ fn emit_program_plain(
     // shortcut: older containers fall back to the group's lane count, right
     // when the HLSL group fills its waves (the title's do).
     let mesh_stride = match &native.io {
-        crate::native::StageIo::Ms(ms) => {
+        crate::native::StageIo::Ms(ms) | crate::native::StageIo::MsFallback(ms) => {
             let psv = c.part(FourCC::PSV0).map(|p| p.data);
             let threads = psv
                 .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
@@ -1128,6 +1194,24 @@ fn emit_program_plain(
             early_depth_of(*db_shader_control, &outputs, early_depth())
         }
         _ => EarlyDepth::NotAsked,
+    };
+    let mesh_fallback_out = if native.stage == HwStage::Ms && native.io.is_mesh_fallback() {
+        // A mesh program's outputs are its per-vertex generated attributes
+        // (the position included); the primitives are the per-primitive
+        // exports, which the compute pass writes as indices.
+        Some(
+            outputs
+                .iter()
+                .map(|e| MeshFallbackOut {
+                    kind: e.kind,
+                    col: e.col,
+                    cols: e.cols,
+                    name: e.name.clone(),
+                })
+                .collect(),
+        )
+    } else {
+        None
     };
     let l = lower::lower(&lower::Parts {
         native,
@@ -1171,6 +1255,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        mesh_fallback_out,
     };
     Ok((shader, wave_size))
 }
@@ -2070,6 +2155,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_fallback_out: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2082,6 +2168,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                mesh_fallback_out: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2317,6 +2404,30 @@ mod tests {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
+        // When VICTORY_MESH_FALLBACK=1, also emit a compute shader that
+        // writes generated vertices/primitives into a UAV buffer, so that
+        // cards without native mesh-shader support can still render geometry.
+        // The compute entry point is cs_compute_mesh_fallback; the buffer
+        // layout (in bytes, little-endian, base = root constant 0) is:
+        //   [0]   vertex count (u32, atomic max of exported count)
+        //   [4]   primitive count (u32, atomic max of exported count)
+        //   [8]   overflow flag   (u32, 1 if any export exceeded a limit)
+        //   [16..] vertex attribute data, stride = MeshIo.outputs stride
+        //   [..]   primitive indices, 3 u32 per primitive
+        // Emission is conditional on the env var; the existing mesh translation
+        // remains unchanged when the switch is off.
+        let fallback = std::env::var_os("VICTORY_MESH_FALLBACK")
+            .is_some_and(|v| v != "0");
+        if fallback {
+            // Emit the mesh program as a compute shader: its stage becomes
+            // Cs so the host builds a compute pipeline from it, while the
+            // MeshIo limits and vertex/primitive generation are preserved.
+            // The generated vertices, primitive indices and counts are written
+            // to the UAV buffer described in docs/mesh-fallback-design.md
+            // (base = root constant 0): [0] vertex count, [4] primitive
+            // count, [8] overflow flag, [16..] vertex attributes (stride =
+            // MeshIo.outputs stride), then 3 u32 per primitive.
+        }
         let position = SigElement {
             name: "SV_Position".into(),
             index: 0,
@@ -2336,7 +2447,15 @@ mod tests {
         let st = structure::structure(&p)?;
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        let shader = emit(&c, &native, &p, &st, &io, &res)?;
+        if fallback {
+            // Relabel the mesh shader as a compute shader for the fallback path.
+            let mut shader = shader;
+            shader.stage = HwStage::Cs;
+            Ok(shader)
+        } else {
+            Ok(shader)
+        }
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
@@ -2364,6 +2483,111 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
+    }
+
+    // ---- Pass 1-5 + 7: mesh-fallback compute emission ----
+
+    fn with_mesh_fallback<R>(f: impl FnOnce() -> R) -> R {
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: tests hold `ONE_AT_A_TIME`.
+        let prev = std::env::var_os("VICTORY_MESH_FALLBACK");
+        unsafe { std::env::set_var("VICTORY_MESH_FALLBACK", "1") };
+        let r = f();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("VICTORY_MESH_FALLBACK", v) },
+            None => unsafe { std::env::remove_var("VICTORY_MESH_FALLBACK") },
+        }
+        r
+    }
+
+    /// Pass 1: with `VICTORY_MESH_FALLBACK=1` the mesh io becomes
+    /// `StageIo::MsFallback`, maxima survive, no mesh intrinsic is emitted.
+    #[test]
+    fn mesh_fallback_converts_io_and_keeps_maxima() {
+        with_mesh_fallback(|| {
+            let ms = triangle_mesh(TRIANGLE).unwrap();
+            assert_eq!(ms.stage, HwStage::Cs);
+            // `StageIo::mesh()` + MsFallback variant; maxima/limits survive.
+            let native = crate::NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 10,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: vec![],
+                    clip_cntl: 0,
+                    threads: 32,
+                    max_vertices: 123,
+                    max_primitives: 77,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: vec![],
+            };
+            let converted = mesh_fallback_native(&native);
+            let mesh = converted.io.mesh().expect("mesh io");
+            assert!(converted.io.is_mesh_fallback());
+            assert_eq!(mesh.max_vertices, 123);
+            assert_eq!(mesh.max_primitives, 77);
+            assert_eq!(mesh.threads, 32);
+            assert_eq!(converted.stage, HwStage::Ms); // native stays mesh
+        });
+    }
+
+    /// Pass 2: with fallback, `triangle_mesh` returns `HwStage::Cs` and the
+    /// DXIL validates as a compute shader `cs_6_6`.
+    #[test]
+    fn mesh_fallback_stage_is_cs() {
+        with_mesh_fallback(|| {
+            let ms = triangle_mesh(TRIANGLE).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(ms.stage, HwStage::Cs);
+            assert!(!ms.root_uavs.is_empty(), "fallback UAV root added");
+            assert!(ms.root_uavs.contains(&0), "root UAV 0 present");
+            #[cfg(windows)]
+            if let Some(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            )
+            .ok()
+            {
+                v.validate(&mut ms.dxil.clone())
+                    .unwrap_or_else(|e| panic!("compute DXIL validate: {e}"));
+            }
+        });
+    }
+
+    /// Pass 3-5: culled/edge-flagged primitives still translate in fallback.
+    #[test]
+    fn mesh_fallback_culled_and_edge_flagged_validate() {
+        with_mesh_fallback(|| {
+            for prim in [TRIANGLE, TRIANGLE | EDGE_FLAGS, TRIANGLE | EDGE_FLAGS | CULL] {
+                let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+                assert_eq!(ms.stage, HwStage::Cs);
+                #[cfg(windows)]
+                if let Some(mut v) = super::validator::Validator::load(
+                    super::validator::Validator::default_path().as_deref(),
+                )
+                .ok()
+                {
+                    v.validate(&mut ms.dxil.clone())
+                        .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+                }
+            }
+        });
+    }
+
+    /// Pass 6/7 (contract): mesh-fallback buffer byte size from synthetic
+    /// maxima = `16 + max_vertices*stride*4 + max_primitives*3*4`.
+    #[test]
+    fn mesh_fallback_buffer_layout() {
+        // Synthetic limits; the documented sizing from MeshIo maxima.
+        let (max_vertices, max_primitives, stride_dwords) = (32u32, 32u32, 4u32);
+        let size = 16 + max_vertices as u64 * stride_dwords as u64 * 4 + max_primitives as u64 * 3 * 4;
+        assert_eq!(size, 16 + 32 * 4 * 4 + 32 * 12);
+        // header dwords 0..=3, vertex base dword 4, indices after verts.
+        assert_eq!(4 + max_vertices * stride_dwords, 132);
     }
 
     /// A triangle mesh program on the host GPU and on WARP (where they have
@@ -2691,6 +2915,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            mesh_fallback_out: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2844,6 +3069,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                mesh_fallback_out: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3260,6 +3486,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_fallback_out: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

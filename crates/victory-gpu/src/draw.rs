@@ -16,9 +16,11 @@ use victory_shader::{ResourceType, RootType, UsedResource};
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::core::Interface;
+use windows::core::{Interface, s};
 
 use crate::host::HostList;
 use crate::object::This;
@@ -485,6 +487,23 @@ struct Batch {
     wrote: bool,
 }
 
+/// Output buffers for mesh-shader fallback: compute writes vertices/indices,
+/// then an indirect draw reads them. Reused per list when limits fit.
+struct MeshFallbackOut {
+    /// UAV buffer: [vertex_count, primitive_count, overflow, pad, vertex data, indices].
+    out: ID3D12Resource,
+    /// DrawIndexedInstanced arguments (5 u32s) filled from counts.
+    args: ID3D12Resource,
+    out_size: u64,
+    max_vertices: u32,
+    max_primitives: u32,
+    vertex_offset: u64,
+    index_offset: u64,
+    vertex_stride: u32,
+    out_state: D3D12_RESOURCE_STATES,
+    args_state: D3D12_RESOURCE_STATES,
+}
+
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
@@ -546,6 +565,8 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Mesh-shader fallback output buffers, reused across dispatches.
+    mesh_fallback: Option<MeshFallbackOut>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -1399,6 +1420,229 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     found
 }
 
+fn mesh_fallback_limits(stage: &crate::pipeline::host::Stage) -> (u32, u32, u32) {
+    let mut max_vertices = 0u32;
+    let mut max_primitives = 0u32;
+    let mut vertex_stride = 16u32;
+    if let Some(programs) = stage.shader.programs() {
+        for prog in programs {
+            if let victory_shader::native::StageIo::Ms(ms) | victory_shader::native::StageIo::MsFallback(ms) = &prog.io {
+                max_vertices = ms.max_vertices;
+                max_primitives = ms.max_primitives;
+                let vtx_outs = ms.outputs.iter().filter(|o| o.param & 0x80 == 0).count() as u32;
+                vertex_stride = (vtx_outs.max(1) * 16).max(16);
+                break;
+            }
+        }
+    }
+    // The generated-vertex stride is the sum of the mesh program's output
+    // component counts (SV_Position is four dwords); prefer the translated
+    // program's own outputs when the fallback carries them.
+    if let Some(outs) = stage.shader.translated().and_then(|t| t.host.mesh_fallback_out.as_ref()) {
+        let stride: u32 = outs.iter().map(|o| u32::from(o.cols)).sum::<u32>().max(4);
+        vertex_stride = stride;
+    }
+    if max_vertices == 0 { max_vertices = 64; }
+    if max_primitives == 0 { max_primitives = 64; }
+    (max_vertices, max_primitives, vertex_stride)
+}
+
+fn uav_barriers(list: &HostList, resources: &[&ID3D12Resource]) {
+    let barriers: Vec<D3D12_RESOURCE_BARRIER> = resources
+        .iter()
+        .map(|r| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some((*r).clone())),
+                }),
+            },
+        })
+        .collect();
+    if !barriers.is_empty() {
+        // SAFETY: open list, live resources.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+    }
+}
+
+fn transit(list: &HostList, res: &ID3D12Resource, state: &mut D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) {
+    if *state == after { return; }
+    let barrier = crate::host::transition(res, *state, after);
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
+    *state = after;
+}
+
+fn zero_buffer_head(list: &HostList, out: &ID3D12Resource, state: &mut D3D12_RESOURCE_STATES) {
+    // Zero first 16 bytes (vertex count, primitive count, overflow, pad).
+    let host = match crate::host::host() { Some(h) => h, None => return };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: 16,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(0),
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let mut upload: Option<ID3D12Resource> = None;
+    let ok = unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut upload,
+        )
+    };
+    if ok.is_err() { return; }
+    let Some(upload) = upload else { return };
+    unsafe {
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if upload.Map(0, None, Some(&mut ptr)).is_ok() {
+            std::ptr::write_bytes(ptr as *mut u8, 0, 16);
+            upload.Unmap(0, None);
+        }
+    }
+    transit(list, out, state, D3D12_RESOURCE_STATE_COPY_DEST);
+    unsafe { list.list.CopyBufferRegion(out, 0, &upload, 0, 16) };
+    transit(list, out, state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list.keep(&upload);
+}
+
+fn bind_fallback_out_uav(list: &HostList, stage: &crate::pipeline::host::Stage, out: &ID3D12Resource) {
+    // Best-effort: bind output buffer as UAV. The fallback compute shader
+    // convention is part 1/2; if it uses a root UAV at slot 0 in ROOT_CBV_SPACE
+    // and the stage exposes it, bind it. Otherwise this is a no-op; part 2's
+    // PSO/root must agree with the shader's bindings.
+    for &(slot, param) in &stage.root_uavs {
+        if slot == 0 {
+            unsafe { list.list.SetComputeRootUnorderedAccessView(param, out.GetGPUVirtualAddress()) };
+            return;
+        }
+    }
+}
+
+fn write_mesh_fallback_args(
+    list: &HostList,
+    out: &ID3D12Resource,
+    out_state: &mut D3D12_RESOURCE_STATES,
+    args: &ID3D12Resource,
+    args_state: &mut D3D12_RESOURCE_STATES,
+    max_primitives: u32,
+) -> bool {
+    let Some(host) = crate::host::host() else { return false };
+    let Some((root, pso)) = mesh_fallback_args_pipeline(&host.device) else {
+        return write_mesh_fallback_args_cpu(list, args, args_state, max_primitives);
+    };
+    transit(list, out, out_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transit(list, args, args_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let l = &list.list;
+    unsafe {
+        l.SetComputeRootSignature(&root);
+        l.SetPipelineState(&pso);
+        l.SetComputeRootUnorderedAccessView(0, out.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(1, args.GetGPUVirtualAddress());
+        let constants = [max_primitives, 0u32, 0u32, 0u32];
+        l.SetComputeRoot32BitConstants(2, 4, constants.as_ptr().cast(), 0);
+        l.Dispatch(1, 1, 1);
+    }
+    true
+}
+
+fn write_mesh_fallback_args_cpu(list: &HostList, args: &ID3D12Resource, args_state: &mut D3D12_RESOURCE_STATES, max_primitives: u32) -> bool {
+    let Some(host) = crate::host::host() else { return false };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: 20,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(0),
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let mut upload: Option<ID3D12Resource> = None;
+    if unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut upload) }.is_err() { return false; }
+    let Some(upload) = upload else { return false };
+    let draw_args: [u32; 5] = [max_primitives.saturating_mul(3), 1, 0, 0, 0];
+    unsafe {
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if upload.Map(0, None, Some(&mut ptr)).is_ok() {
+            std::ptr::copy_nonoverlapping(draw_args.as_ptr() as *const u8, ptr as *mut u8, 20);
+            upload.Unmap(0, None);
+        }
+    }
+    transit(list, args, args_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    unsafe { list.list.CopyBufferRegion(args, 0, &upload, 0, 20) };
+    transit(list, args, args_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list.keep(&upload);
+    true
+}
+
+fn mesh_fallback_args_pipeline(device: &ID3D12Device) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    static CACHE: std::sync::OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| mesh_fallback_args_pipeline_build(device).ok()).clone()
+}
+
+fn mesh_fallback_args_pipeline_build(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let hlsl = b"RWByteAddressBuffer Out : register(u0);\nRWByteAddressBuffer Args : register(u1);\ncbuffer C : register(b0) { uint max_prims; uint3 pad; }\n[numthreads(1,1,1)] void main() { uint prims = min(Out.Load(4), max_prims); Args.Store(0, prims*3); Args.Store(4,1); Args.Store(8,0); Args.Store(12,asuint(0)); Args.Store(16,0); }\n\0";
+    let mut blob: Option<ID3DBlob> = None;
+    let mut err: Option<ID3DBlob> = None;
+    let hr = unsafe { D3DCompile(hlsl.as_ptr().cast(), hlsl.len()-1, s!("mesh_fallback_args"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut blob, Some(&mut err)) };
+    hr?;
+    let blob = blob.ok_or_else(windows::core::Error::empty)?;
+    let shader = D3D12_SHADER_BYTECODE { pShaderBytecode: unsafe { blob.GetBufferPointer() }, BytecodeLength: unsafe { blob.GetBufferSize() } };
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    let mut rs_blob: Option<ID3DBlob> = None;
+    let mut rs_err: Option<ID3DBlob> = None;
+    let hr = unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, Some(&mut rs_err)) };
+    hr?;
+    let rs_blob = rs_blob.ok_or_else(windows::core::Error::empty)?;
+    let rs_bytes = unsafe { std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast::<u8>(), rs_blob.GetBufferSize()) };
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, rs_bytes)? };
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+        CS: shader,
+        NodeMask: 0,
+        CachedPSO: D3D12_CACHED_PIPELINE_STATE::default(),
+        Flags: D3D12_PIPELINE_STATE_FLAG_NONE,
+    };
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc)? };
+    Ok((root, pso))
+}
+
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         if !self.dynamic.is_empty() {
@@ -1428,6 +1672,7 @@ impl State {
         self.depth_bounds = None;
         self.window = None;
         self.batch = None;
+        self.mesh_fallback = None;
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -4486,6 +4731,82 @@ impl State {
         )
     }
 
+    /// Ensure the mesh-fallback output/args buffers exist and are large enough.
+    fn mesh_fallback_ensure(
+        &mut self,
+        max_vertices: u32,
+        max_primitives: u32,
+        vertex_stride: u32,
+    ) -> Option<()> {
+        let vs = vertex_stride.max(16) as u64;
+        let vertex_offset = 16u64;
+        let vertex_bytes = vs.saturating_mul(max_vertices as u64);
+        let index_offset = (vertex_offset + vertex_bytes + 15) & !15;
+        let index_bytes = 12u64.saturating_mul(max_primitives as u64);
+        let out_size = (index_offset + index_bytes).max(64);
+        let args_size = 20u64; // DrawIndexedInstanced
+        let fits = self.mesh_fallback.as_ref().is_some_and(|b| {
+            b.out_size >= out_size
+                && b.max_vertices >= max_vertices
+                && b.max_primitives >= max_primitives
+                && b.vertex_stride == vertex_stride
+        });
+        if fits {
+            return Some(());
+        }
+        let host = crate::host::host()?;
+        let make = |size: u64, flags: D3D12_RESOURCE_FLAGS| -> Option<ID3D12Resource> {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Alignment: 0,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT(0), // UNKNOWN
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: standard committed resource creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut out,
+                    )
+                    .ok()?;
+            }
+            out
+        };
+        let out = make(out_size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+        let args = make(args_size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+        crate::host::name(&out, || "mesh fallback out".to_owned());
+        crate::host::name(&args, || "mesh fallback args".to_owned());
+        self.mesh_fallback = Some(MeshFallbackOut {
+            out,
+            args,
+            out_size,
+            max_vertices,
+            max_primitives,
+            vertex_offset,
+            index_offset,
+            vertex_stride,
+            out_state: D3D12_RESOURCE_STATE_COMMON,
+            args_state: D3D12_RESOURCE_STATE_COMMON,
+        });
+        Some(())
+    }
+
     /// A mesh draw under `VICTORY_MESH_TEST=scissor` rasterises one pixel:
     /// the scissors before it (`on`), the title's after it.
     fn mesh_scissor(&self, list: &HostList, on: bool) {
@@ -4500,14 +4821,398 @@ impl State {
         }
     }
 
+    fn ensure_heaps(&mut self, list: &HostList, p: &HostPipeline, _compute: bool) {
+        let l = &list.list;
+        if self.heaps[0] == 0
+            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && let Some(heap) = crate::descriptor::lent_heap()
+        {
+            self.heaps[0] = heap;
+        }
+        if !self.host_heaps_set || self.host_heaps != self.heaps {
+            let mut view_heap: Option<ID3D12DescriptorHeap> = None;
+            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+            for &h in &self.heaps {
+                if h == 0 { continue; }
+                let title_heap = crate::descriptor::heap(h as This);
+                if let Some(host_heap) = title_heap.host() {
+                    if title_heap.samplers() { sampler_heap = Some(host_heap.heap.clone()); }
+                    else { view_heap = Some(host_heap.heap.clone()); }
+                }
+            }
+            if view_heap.is_none() { view_heap = crate::host::host().and_then(|h| h.fallback_view_heap().cloned()); }
+            if sampler_heap.is_none() { sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned()); }
+            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            if let Some(h) = view_heap { list.keep(&h); heaps.push(Some(h)); }
+            if let Some(h) = sampler_heap { list.keep(&h); heaps.push(Some(h)); }
+            if !heaps.is_empty() { unsafe { l.SetDescriptorHeaps(&heaps) }; }
+            self.host_heaps = self.heaps;
+            self.host_heaps_set = true;
+            self.host_roots = [0; 2];
+        }
+    }
+
+    fn bind_stage_root_views(
+        &mut self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+        memory: &Option<crate::memory::Ready>,
+        compute: bool,
+        writes: bool,
+    ) {
+        let l = &list.list;
+        let t = stage.translated();
+        for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+            for &(slot, param) in views {
+                if srv && slot == victory_shader::emit::SLOT_MEMORY {
+                    if let Some(m) = memory {
+                        unsafe {
+                            if compute { l.SetComputeRootShaderResourceView(param, m.directory); }
+                            else { l.SetGraphicsRootShaderResourceView(param, m.directory); }
+                        }
+                    }
+                    continue;
+                }
+                if srv && slot == victory_shader::emit::SLOT_STRIDES {
+                    if let Some(gpu) = self.heap_buffers(list) {
+                        unsafe {
+                            if compute { l.SetComputeRootShaderResourceView(param, gpu); }
+                            else { l.SetGraphicsRootShaderResourceView(param, gpu); }
+                        }
+                    }
+                    continue;
+                }
+                if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                    if let Some(gpu) = self.heap_strides(list) {
+                        unsafe {
+                            if compute { l.SetComputeRootShaderResourceView(param, gpu); }
+                            else { l.SetGraphicsRootShaderResourceView(param, gpu); }
+                        }
+                    }
+                    continue;
+                }
+                let tabled = srv && crate::pipeline::host::bounded_root_srvs();
+                let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    if tabled { let _ = self.root_srv_table(list, None, param, compute, false); }
+                    continue;
+                };
+                let biased = srv && t.host.user_data.iter().any(|u| {
+                    u.slot == slot && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                });
+                if tabled {
+                    let _ = self.root_srv_table(list, Some(address), param, compute, biased);
+                    continue;
+                }
+                let Some(mut gpu) = root_view(list, address, srv) else { continue };
+                if biased {
+                    gpu -= u64::from(self.host_word(compute, victory_shader::emit::USER_VIEW_BIAS, slot, 0, None));
+                }
+                unsafe {
+                    match (compute, srv) {
+                        (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                        (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                        (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                        (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                    }
+                }
+            }
+        }
+        for &(slot, param) in &stage.root_uavs {
+            if slot == victory_shader::emit::SLOT_FAULTS {
+                if let Some(m) = memory {
+                    unsafe {
+                        if compute { l.SetComputeRootUnorderedAccessView(param, m.faults); }
+                        else { l.SetGraphicsRootUnorderedAccessView(param, m.faults); }
+                    }
+                }
+                continue;
+            }
+            let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::View(address)) => Some(address),
+                _ => None,
+            };
+            let _ = self.root_uav(list, address, param, compute, writes);
+        }
+    }
+
+    fn bind_fallback_compute(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        out: &ID3D12Resource,
+        out_state: &mut D3D12_RESOURCE_STATES,
+        _args: &ID3D12Resource,
+    ) -> bool {
+        let l = &list.list;
+        self.early_textures(list, p, true);
+        if crate::host::walls_trace() { self.walls_census(p, true); }
+        self.ensure_heaps(list, p, true);
+        // Set compute root and PSO.
+        let root_raw = root.as_raw() as usize;
+        if self.host_roots[1] != root_raw {
+            unsafe { l.SetComputeRootSignature(root) };
+            self.host_roots[1] = root_raw;
+        }
+        let pso_raw = pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso_raw;
+            list.bind_pipeline(&p.name, pso, root);
+        }
+        // Bind stage user data and root views as compute.
+        let Some(stage) = p.stages.first() else { return false };
+        let t = stage.translated();
+        STORES.set(t.stores);
+        let made = self.tables(list, &t.tables, true);
+        STORES.set(true);
+        if made.iter().any(|m| m.1 == u32::MAX) { return false; }
+        let writes = (t.stores || !write_skip())
+            && !crate::pipeline::builder_quarantined(self.pipeline as This);
+        let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+            let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                crate::memory::Use::Builds { back: writes }
+            } else {
+                crate::memory::Use::Reads
+            };
+            self.memory_ready(list, t, true, use_)
+        } else { None };
+        if let Some((param, dwords)) = stage.user_data {
+            let mut room = [0u32; 64];
+            let mut more = Vec::new();
+            let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                Some(v) => v, None => { more.resize(dwords as usize, 0); &mut more }
+            };
+            for u in &t.host.user_data {
+                if let RootType::Other(kind) = u.root {
+                    values[u.index as usize] = self.host_word(true, kind, u.slot, u.dword, memory.as_ref());
+                    continue;
+                }
+                let fresh = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
+                values[u.index as usize] = match fresh {
+                    Some(&(_, offset)) => offset,
+                    None => self.user_value(true, u.slot, u.root, u.dword),
+                };
+            }
+            unsafe { l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0) };
+        }
+        // Root SRVs/UAVs/CBVs best-effort: reuse existing binding logic patterns.
+        self.bind_stage_root_views(list, stage, &memory, true, writes);
+        // Bind output buffer as UAV at slot 0 in ROOT_CBV_SPACE if pipeline expects it.
+        // This is a best-effort convention for fallback compute shaders.
+        bind_fallback_out_uav(list, stage, out);
+        transit(list, out, out_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list.twins_written();
+        true
+    }
+
+    fn bind_fallback_graphics(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pso: &ID3D12PipelineState,
+        root: &ID3D12RootSignature,
+        out: &ID3D12Resource,
+        out_state: &mut D3D12_RESOURCE_STATES,
+        vertex_offset: u64,
+        index_offset: u64,
+        vertex_stride: u32,
+        max_primitives: u32,
+    ) -> bool {
+        let l = &list.list;
+        self.early_textures(list, p, false);
+        if crate::host::walls_trace() { self.walls_census(p, false); }
+        self.ensure_heaps(list, p, false);
+        let root_raw = root.as_raw() as usize;
+        if self.host_roots[0] != root_raw {
+            unsafe { l.SetGraphicsRootSignature(root) };
+            self.host_roots[0] = root_raw;
+        }
+        let pso_raw = pso.as_raw() as usize;
+        if self.host_pipeline != pso_raw {
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso_raw;
+            list.bind_pipeline(&p.name, pso, root);
+        }
+        // Sync render targets/depth as normal draw.
+        const RENDER_TARGET: u32 = 0x4;
+        if !self.targets_synced {
+            for &t in &self.targets { crate::list::ensure_state(list, t as This, RENDER_TARGET); }
+            self.targets_synced = true;
+        }
+        if self.depth != 0 {
+            list.twin_use(self.depth as This, false, true);
+            let state = if self.depth_state == DEPTH_READ {
+                let (tested, read) = TESTED_DEPTH.get();
+                if read && tested == self.depth { DEPTH_READ | SHADER_RESOURCE } else { DEPTH_READ }
+            } else { DEPTH_WRITE };
+            if state != self.last_depth_state {
+                crate::list::ensure_state(list, self.depth as This, state);
+                self.last_depth_state = state;
+            }
+        }
+        // Bind pixel stage (and any other non-mesh stage) resources.
+        for stage in &p.stages {
+            if stage.shader.stage == "mesh" { continue; }
+            let t = stage.translated();
+            STORES.set(t.stores);
+            let made = self.tables(list, &t.tables, false);
+            STORES.set(true);
+            if made.iter().any(|m| m.1 == u32::MAX) { return false; }
+            let writes = (t.stores || !write_skip())
+                && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+                let use_ = if crate::pipeline::is_builder(self.pipeline as This) || writes && t.stores_by_address {
+                    crate::memory::Use::Builds { back: writes }
+                } else { crate::memory::Use::Reads };
+                self.memory_ready(list, t, false, use_)
+            } else { None };
+            if let Some((param, dwords)) = stage.user_data {
+                let mut room = [0u32; 64];
+                let mut more = Vec::new();
+                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                    Some(v) => v, None => { more.resize(dwords as usize, 0); &mut more }
+                };
+                for u in &t.host.user_data {
+                    if let RootType::Other(kind) = u.root {
+                        values[u.index as usize] = self.host_word(false, kind, u.slot, u.dword, memory.as_ref());
+                        continue;
+                    }
+                    let fresh = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    values[u.index as usize] = match fresh {
+                        Some(&(_, offset)) => offset,
+                        None => self.user_value(false, u.slot, u.root, u.dword),
+                    };
+                }
+                unsafe { l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0) };
+            }
+            self.bind_stage_root_views(list, stage, &memory, false, writes);
+        }
+        // Make out buffer readable: synthetic vertex shader reads generated
+        // vertices (fallback UAV slot 0), IA as index buffer.
+        transit(list, out, out_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        // Bind output buffer as UAV for the synthetic VS (fallback root UAV slot 0).
+        let uav0 = p.stages.iter().find_map(|s| s.root_uavs.iter().find(|(sl, _)| *sl == 0).map(|&(_, pa)| pa));
+        if let Some(param) = uav0 {
+            unsafe { list.list.SetGraphicsRootUnorderedAccessView(param, out.GetGPUVirtualAddress()) };
+        }
+        // Bind index buffer at index region.
+        let ib = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: unsafe { out.GetGPUVirtualAddress() } + index_offset,
+            SizeInBytes: (max_primitives.saturating_mul(12)) as u32,
+            Format: DXGI_FORMAT(42), // R32_UINT
+        };
+        unsafe { l.IASetIndexBuffer(Some(&ib)) };
+        // Vertex buffer: synthetic VS typically reads from UAV/SRV by SV_VertexID; no VB needed.
+        // Set topology to triangle list.
+        unsafe { l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)) }; // TRIANGLELIST
+        let _ = (vertex_offset, vertex_stride); // used by synthetic VS convention
+        true
+    }
+
+    /// Mesh-fallback path: run mesh program as compute, then draw indirectly.
+    fn dispatch_mesh_fallback(
+        &mut self,
+        list: &HostList,
+        p: &'static HostPipeline,
+        groups_x: u32,
+    ) -> bool {
+        let Some(compute_pso) = p.fallback_compute_pso.as_ref() else { return false };
+        let Some(graphics_pso) = p.fallback_graphics_pso.as_ref() else { return false };
+        // Stub fallback returns the same PSO as native mesh; let native path handle it.
+        if compute_pso.as_raw() == p.pso.as_raw() || graphics_pso.as_raw() == p.pso.as_raw() {
+            return false;
+        }
+        let Some(stage) = p.stages.first() else { return false };
+        let (max_vertices, max_primitives, vertex_stride) = mesh_fallback_limits(stage);
+        if max_vertices == 0 || max_primitives == 0 {
+            return false;
+        }
+        if self.mesh_fallback_ensure(max_vertices, max_primitives, vertex_stride).is_none() {
+            return false;
+        }
+
+        let (out, args, vertex_offset, index_offset, vs, mut out_state, mut args_state) = {
+            let b = self.mesh_fallback.as_ref().unwrap();
+            (b.out.clone(), b.args.clone(), b.vertex_offset, b.index_offset, b.vertex_stride, b.out_state, b.args_state)
+        };
+
+        // 1) Compute pass: bind fallback compute pipeline and dispatch.
+        let compute_root = p.fallback_compute_root.as_ref().unwrap_or(&p.root);
+        if !self.bind_fallback_compute(list, p, compute_pso, compute_root, &out, &mut out_state, &args) {
+            if let Some(b) = self.mesh_fallback.as_mut() { b.out_state = out_state; b.args_state = args_state; }
+            return false;
+        }
+        // Zero counts/overflow header (first 16 bytes).
+        zero_buffer_head(list, &out, &mut out_state);
+        let gx = groups_x.min(65_535).max(1);
+        // SAFETY: open list, compute PSO/root bound.
+        unsafe { list.list.Dispatch(gx, 1, 1) };
+
+        // 2) UAV barrier on output and args buffers.
+        uav_barriers(list, &[&out, &args]);
+
+        // 3) Convert primitive count to DrawIndexedInstanced args.
+        if !write_mesh_fallback_args(list, &out, &mut out_state, &args, &mut args_state, max_primitives) {
+            if let Some(b) = self.mesh_fallback.as_mut() { b.out_state = out_state; b.args_state = args_state; }
+            return false;
+        }
+        uav_barriers(list, &[&args]);
+        // Args helper used compute state; force rebind.
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+
+        // 4) Graphics pass: bind fallback graphics pipeline and draw.
+        let graphics_root = p.fallback_graphics_root.as_ref().unwrap_or(&p.root);
+        if !self.bind_fallback_graphics(list, p, graphics_pso, graphics_root, &out, &mut out_state, vertex_offset, index_offset, vs, max_primitives) {
+            if let Some(b) = self.mesh_fallback.as_mut() { b.out_state = out_state; b.args_state = args_state; }
+            return false;
+        }
+        transit(list, &args, &mut args_state, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.mesh_scissor(list, true);
+        let Some(sig) = host_signature(1, 20) else {
+            if let Some(b) = self.mesh_fallback.as_mut() { b.out_state = out_state; b.args_state = args_state; }
+            return false;
+        }; // DRAW_INDEXED
+        // SAFETY: open list with graphics state bound, args buffer valid.
+        unsafe {
+            list.list.ExecuteIndirect(sig, 1, &args, 0, None, 0);
+        }
+        if let Some(b) = self.mesh_fallback.as_mut() { b.out_state = out_state; b.args_state = args_state; }
+        self.mesh_scissor(list, false);
+        self.drew(Some(p));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = if mesh_test() != 1 && mesh_kept(self.pipeline)
-            && let Some(p) = self.prepare_for(list, false, true)
+        if mesh_test() == 1 || !mesh_kept(self.pipeline) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+            return;
+        };
+        if p.mesh_fallback && p.fallback_compute_pso.is_some() && p.fallback_graphics_pso.is_some() {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh-fallback {x}"), false));
+            if self.dispatch_mesh_fallback(list, p, x) {
+                return;
+            }
+            // Fall through to native if fallback routing failed (e.g. stub).
+        }
+        let ran = if let Some(p) = self.prepare_for(list, false, true)
             && let Some(l6) = list.list6.as_ref()
         {
             #[cfg(feature = "diagnostics")]
@@ -4515,8 +5220,6 @@ impl State {
             self.mesh_scissor(list, true);
             #[cfg(feature = "diagnostics")]
             list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
-            // (The host takes 65,535 groups in a dimension: more is
-            // undefined there.)
             if x > 65_535 {
                 once!(x, "a mesh dispatch of more groups than the host takes: cut");
             }
@@ -5329,6 +6032,17 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
+        // When the mesh-shader fallback is active (VICTORY_MESH_FALLBACK=1 and
+        // the host lacks native mesh shaders), indirect mesh dispatches would
+        // need to route through the compute path:
+        //   1. dispatch compute pass (using fallback_compute_pso)
+        //   2. UAV barrier (transition output buffer to general/read)
+        //   3. ExecuteIndirect draw (using fallback_graphics_pso, primitive
+        //      count read from the UAV buffer's first two dwords)
+        // The compute shader writes generated vertices/primitives into the UAV
+        // buffer; the synthetic vertex shader reads them by SV_VertexID.
+        // TODO: implement the compute dispatch + UAV barrier + indirect draw.
+        // For now, fall through to the native mesh path (which works on WARP).
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -5389,6 +6103,26 @@ impl State {
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
+        }
+        // Simple indirect mesh fallback: single record, no count buffer.
+        if kind == MESH && p.mesh_fallback && p.fallback_compute_pso.is_some() && p.fallback_graphics_pso.is_some() {
+            let is_stub = p.fallback_compute_pso.as_ref().is_some_and(|c| c.as_raw() == p.pso.as_raw());
+            if !is_stub && max == 1 && count.is_none() {
+                args.refresh(list, arguments, len);
+                let gx = unsafe { std::ptr::read_unaligned(args.card_data().add(args.offset(arguments) as usize).cast::<u32>()) };
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("indirect mesh-fallback {gx} at {arguments:#x}"), false));
+                if self.dispatch_mesh_fallback(list, p, gx.min(65_535)) {
+                    #[cfg(feature = "diagnostics")]
+                    list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+                    return true;
+                }
+            }
+            if !is_stub {
+                why("mesh fallback indirect path only supports single-record no-count dispatches");
+                return false;
+            }
+            // stub: fall through to native
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {

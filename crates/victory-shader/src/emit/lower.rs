@@ -326,6 +326,13 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// Mesh-shader fallback (`VICTORY_MESH_FALLBACK=1`,
+    /// [`crate::native::StageIo::MsFallback`]): a mesh program is emitted as
+    /// a compute shader whose vertex/primitive exports become UAV stores
+    /// into the mesh-fallback output buffer, instead of mesh intrinsics.
+    /// `s.mesh` is still set (maxima/limits survive); no mesh intrinsic is
+    /// emitted. See `docs/mesh-compute-emission-plan.md`.
+    mesh_fallback: bool,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
     /// branch lies between the entry and the block, or the program has a
     /// loop a lane can be cut out of): the barrier there keeps its fences
@@ -1649,7 +1656,7 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
 fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
-        StageIo::Ms(ms) => &ms.outputs,
+        StageIo::Ms(ms) | StageIo::MsFallback(ms) => &ms.outputs,
         _ => return HashMap::new(),
     };
     let per_vertex = || entries.iter().filter(|o| o.param & 0x80 == 0);
@@ -1724,6 +1731,8 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        // Pass 2: mesh-fallback emits `cs_6_6` compute (kind 5), not `ms`.
+        s.mesh_fallback = x.native.io.is_mesh_fallback();
         // The console's early depth test, where it asks for one and the
         // switch is on (`VICTORY_EARLY_DEPTH`).
         if let StageIo::Ps { db_shader_control, .. } = &x.native.io
@@ -1941,7 +1950,7 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
-        if let StageIo::Ms(ms) = &x.native.io {
+        if let StageIo::Ms(ms) | StageIo::MsFallback(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
@@ -2048,7 +2057,8 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
-            writes_uavs,
+            // Mesh-fallback emits UAV stores; barriers must fence them.
+            writes_uavs: writes_uavs || x.native.io.is_mesh_fallback(),
             src0: None,
             console_lanes,
             split_lds,
@@ -2081,6 +2091,7 @@ impl<'a> Lower<'a> {
             pair_base: None,
             flat: None,
             no_barrier,
+            mesh_fallback: x.native.io.is_mesh_fallback(),
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
@@ -5244,8 +5255,21 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        // The mesh intrinsics `setMeshOutputCounts`/`emitIndices` do not
+        // exist in compute; in mesh-fallback mode the counts and culled
+        // primitives are emitted as UAV stores instead (Passes 3-4). Keep
+        // running the prologue so `s.mesh` maxima/limits are computed.
+        let mesh_fallback = self.mesh_fallback;
+        if !mesh_fallback {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        } else {
+            // Pass 3: `setMeshOutputCounts` becomes UAV stores; keep the
+            // "maxima as counts" shortcut, emit `[base+0]`/`[base+4]`
+            // (atomic max) and flag overflow past the declared limits.
+            self.mesh_fallback_atomic_max(0, v);
+            self.mesh_fallback_atomic_max(4, p);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -5264,17 +5288,151 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if mesh_fallback {
+                // No `emitIndices` in compute; write the culled (0,0,0)
+                // primitive as UAV stores (Pass 4).
+                self.mesh_fallback_store_indices(index, z, z, z);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    // ---- Mesh-shader fallback: compute + UAV output ----
+    //
+    // When `mesh_fallback` is set the program is emitted as a `cs_6_6`
+    // compute shader. Vertex and primitive exports become raw stores into
+    // root UAV 0; the output buffer (all u32, little-endian; `base` a
+    // dword offset, 0 here) is laid out (docs/mesh-compute-emission-plan.md):
+    //   [base+0]  vertex count    (atomic max of exported count)
+    //   [base+4]  primitive count (atomic max of exported count)
+    //   [base+8]  overflow flag   (1 if any export exceeded a limit)
+    //   [base+16 ..] vertex attributes, stride = outputs stride (dwords)
+    //   [..]      primitive indices, 3 u32 per primitive
+    // (offsets below are byte offsets into the raw buffer; `[base+4]` etc.
+    // are byte offsets per the shader↔GPU contract.)
+
+    /// Root UAV slot of the mesh-fallback output buffer.
+    const MESH_FALLBACK_UAV: u8 = super::shader::MESH_FALLBACK_UAV_SLOT;
+    /// Header dwords before vertex data (`[base+16 ..]` = 4 dwords).
+    const MESH_FALLBACK_HEADER_DWORDS: u32 = 4;
+
+    fn mesh_fallback_handle(&mut self) -> V {
+        self.s.root_uav_handle(Self::MESH_FALLBACK_UAV)
+    }
+
+    /// Dwords per vertex: sum of output columns (per-vertex outputs).
+    fn mesh_fallback_stride_dwords(&self) -> u32 {
+        self.s.outputs.iter().map(|o| u32::from(o.cols)).sum::<u32>().max(1)
+    }
+
+    /// Cumulative dword offset of output element `id` within a vertex.
+    fn mesh_fallback_output_offset(&self, id: usize) -> u32 {
+        self.s.outputs.iter().take(id).map(|o| u32::from(o.cols)).sum()
+    }
+
+    fn mesh_fallback_max_vertices(&self) -> u32 {
+        self.s.mesh.map(|m| m.max_vertices).unwrap_or(0)
+    }
+
+    fn mesh_fallback_max_primitives(&self) -> u32 {
+        self.s.mesh.map(|m| m.max_primitives).unwrap_or(0)
+    }
+
+    /// A raw store of one dword at byte `byte` of the fallback UAV.
+    fn mesh_fallback_store_dword(&mut self, byte: V, value: V) {
+        let h = self.mesh_fallback_handle();
+        let iu = self.s.m.undef(self.s.t.i32);
+        let void = self.s.t.void;
+        let mask = self.s.m.i8(1);
+        let four = self.s.m.i32(4);
+        let args = [h, byte, iu, value, iu, iu, iu, mask, four];
+        self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    /// `dx.op.atomicBinOp` unsigned max (op 7) on `[base + byte]`.
+    fn mesh_fallback_atomic_max(&mut self, byte: u32, value: V) {
+        let h = self.mesh_fallback_handle();
+        let i32t = self.s.t.i32;
+        let op = self.s.m.i32(7); // DXIL unsigned max
+        let b = self.s.m.i32(byte);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let args = [h, op, b, iu, iu, value];
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+    }
+
+    /// Set the overflow flag `[base+8] = 1` (atomic max).
+    fn mesh_fallback_overflow(&mut self) {
+        let one = self.s.m.i32(1);
+        self.mesh_fallback_atomic_max(8, one);
+    }
+
+    /// Store vertex `x` at vertex index `vertex`, output `id` col `col`,
+    /// already converted; returns nothing. `dword_extra` adjusts (half).
+    fn mesh_fallback_store_vertex(&mut self, id: usize, col: u8, vertex: V, value: V, extra_dword: u32) {
+        let stride = self.mesh_fallback_stride_dwords();
+        let out_off = self.mesh_fallback_output_offset(id);
+        // vertex_base = 16/4 + vertex_index*stride + output_offset (dword)
+        let header = self.s.m.i32(Self::MESH_FALLBACK_HEADER_DWORDS * 4);
+        let kstride = self.s.m.i32(stride * 4);
+        let koff = self.s.m.i32((out_off + u32::from(col) + extra_dword) * 4);
+        let v_stride = self.s.m.bin(self.cur, Bin::Mul, vertex, kstride);
+        let mut byte = self.s.m.bin(self.cur, Bin::Add, header, v_stride);
+        byte = self.s.m.bin(self.cur, Bin::Add, byte, koff);
+        self.mesh_fallback_store_dword(byte, value);
+    }
+
+    /// Atomic max `[base+0]` with `vertex_index + 1`.
+    fn mesh_fallback_count_vertex(&mut self, vertex: V) {
+        let h = self.mesh_fallback_handle();
+        let i32t = self.s.t.i32;
+        let one = self.s.m.i32(1);
+        let op = self.s.m.i32(7);
+        let b = self.s.m.i32(0);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let count = self.s.m.bin(self.cur, Bin::Add, vertex, one);
+        let args = [h, op, b, iu, iu, count];
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+    }
+
+    /// Store primitive `prim`'s three indices; `prim_base = 16/4 +
+    /// max_vertices*stride + prim*3` dwords; atomic max `[base+4]`.
+    fn mesh_fallback_store_indices(&mut self, prim: V, i0: V, i1: V, i2: V) {
+        let stride = self.mesh_fallback_stride_dwords();
+        let maxv = self.mesh_fallback_max_vertices();
+        let prim_header = (Self::MESH_FALLBACK_HEADER_DWORDS + maxv * stride) * 4;
+        let kbase = self.s.m.i32(prim_header);
+        let k3 = self.s.m.i32(12);
+        let p3 = self.s.m.bin(self.cur, Bin::Mul, prim, k3);
+        let mut byte = self.s.m.bin(self.cur, Bin::Add, kbase, p3);
+        self.mesh_fallback_store_dword(byte, i0);
+        let k4 = self.s.m.i32(4);
+        byte = self.s.m.bin(self.cur, Bin::Add, byte, k4);
+        self.mesh_fallback_store_dword(byte, i1);
+        byte = self.s.m.bin(self.cur, Bin::Add, byte, k4);
+        self.mesh_fallback_store_dword(byte, i2);
+    }
+
+    /// Atomic max `[base+4]` with `primitive_index + 1`.
+    fn mesh_fallback_count_primitive(&mut self, prim: V) {
+        let h = self.mesh_fallback_handle();
+        let i32t = self.s.t.i32;
+        let one = self.s.m.i32(1);
+        let op = self.s.m.i32(7);
+        let b = self.s.m.i32(4);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let count = self.s.m.bin(self.cur, Bin::Add, prim, one);
+        let args = [h, op, b, iu, iu, count];
+        self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -13160,6 +13318,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        let mesh_fallback = mesh && self.mesh_fallback && !primitive;
+        let mut stores_made = 0usize;
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13177,7 +13337,8 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
+            let comp = el.comp;
+            let (suffix, x) = match comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13188,6 +13349,23 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            if mesh_fallback {
+                // Pass 3: no `storeVertexOutput`; raw store at
+                // vertex_base = 16/4 + vertex*stride + output_offset. Keep
+                // the same value conversion; the raw buffer holds dwords.
+                let vertex = self.mesh_thread();
+                let bits = if comp == 9 { self.as_int(x) } else { x };
+                self.mesh_fallback_store_vertex(id, col, vertex, bits, 0);
+                stores_made += 1;
+                continue;
+            }
+            if mesh && self.mesh_fallback && primitive {
+                // Pass 4/5: per-primitive outputs are not part of the
+                // mesh-fallback contract (only indices + vertex attrs);
+                // no `storePrimitiveOutput` in compute. (Per-primitive
+                // outputs are dropped; see docs.)
+                continue;
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -13206,6 +13384,13 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        // Pass 3: after all stores, atomic max `[base+0]` with
+        // `vertex_index + 1`. (A culled/unguarded lane still ran under its
+        // own guard; count only inside.)
+        if mesh_fallback && stores_made > 0 {
+            let vertex = self.mesh_thread();
+            self.mesh_fallback_count_vertex(vertex);
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -13262,9 +13447,47 @@ impl<'a> Lower<'a> {
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        if self.mesh_fallback {
+            // Pass 4/5: no `emitIndices` in compute. Write 3-u32 indices
+            // to `prim_base = 16/4 + max_vertices*stride + prim*3`; a
+            // culled primitive writes (0,0,0) and does not count; atomic
+            // max `[base+4]`. Overflow `[base+8]` if `prim >=
+            // max_primitives` or any index >= `max_vertices`. Edge flags
+            // (bits 9/19/29) and the console's cull bit handling match the
+            // mesh path; bit 31 culling maps to (0,0,0).
+            let o0 = args[1];
+            let o1 = args[2];
+            let o2 = args[3];
+            self.mesh_fallback_store_indices(flat, o0, o1, o2);
+            // not counted when culled:
+            let not_culled = self.s.m.bool(true);
+            let run = self.s.m.bin(c, Bin::Xor, culled, not_culled); // !culled
+            let inside = self.begin_guarded(Some(run));
+            self.mesh_fallback_count_primitive(flat);
+            self.end_guarded(inside, &[]);
+            // overflow: any index >= max_vertices
+            if let Some(mesh) = self.s.mesh {
+                let n = self.s.m.i32(mesh.max_vertices);
+                let mut over = self.s.m.bool(false);
+                for i in indices {
+                    let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                    over = self.s.m.bin(c, Bin::Or, over, past);
+                }
+                let set = self.begin_guarded(Some(over));
+                self.mesh_fallback_overflow();
+                self.end_guarded(set, &[]);
+            }
+            // overflow: prim >= max_primitives
+            let p = self.s.m.i32(self.mesh_fallback_max_primitives());
+            let over = self.s.m.cmp(c, pred::IUGE, flat, p);
+            let set = self.begin_guarded(Some(over));
+            self.mesh_fallback_overflow();
+            self.end_guarded(set, &[]);
+        } else {
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -13272,9 +13495,7 @@ impl<'a> Lower<'a> {
     /// The per-vertex arbitrary row no mesh output entry names but one
     /// (the 2020 compiler's zeroed entry).
     fn unnamed_row(&self) -> Option<u8> {
-        let StageIo::Ms(ms) = &self.x.native.io else {
-            return None;
-        };
+        let ms = self.x.native.io.mesh()?;
         let named = |r: u32| {
             ms.outputs
                 .iter()

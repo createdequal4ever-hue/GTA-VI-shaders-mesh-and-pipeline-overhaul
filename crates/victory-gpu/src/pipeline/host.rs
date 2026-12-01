@@ -381,6 +381,18 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Whether this pipeline was created via the mesh-shader fallback
+    /// (compute + synthetic vertex) path instead of the native mesh path.
+    pub(crate) mesh_fallback: bool,
+    /// The compute pipeline used when `mesh_fallback` is true (None otherwise).
+    pub(crate) fallback_compute_pso: Option<ID3D12PipelineState>,
+    /// Root signature for the fallback compute pipeline.
+    pub(crate) fallback_compute_root: Option<ID3D12RootSignature>,
+    /// The synthetic-vertex + pixel graphics pipeline used when `mesh_fallback`
+    /// is true (None otherwise; the native mesh path uses `pso` instead).
+    pub(crate) fallback_graphics_pso: Option<ID3D12PipelineState>,
+    /// Root signature for the fallback graphics pipeline.
+    pub(crate) fallback_graphics_root: Option<ID3D12RootSignature>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -434,16 +446,35 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        // Mesh-shader fallback (VICTORY_MESH_FALLBACK on a host without native
+        // mesh shaders) runs the mesh program as a compute shader, so its root
+        // signature must be visible to compute (and the graphics side). Use
+        // ALL visibility in that case instead of mesh/pixel-only.
+        let fallback_active = mesh.is_some()
+            && crate::switch::on("VICTORY_MESH_FALLBACK")
+            && !host()?.mesh_shaders();
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
+                (Some(ms), _) => (
+                    ms,
+                    if fallback_active {
+                        D3D12_SHADER_VISIBILITY_ALL
+                    } else {
+                        D3D12_SHADER_VISIBILITY_MESH
+                    },
+                ),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+            stages.extend(find("pixel").map(|ps| {
+                // Pixel stage stays pixel-visible (even in fallback): mesh stage
+                // becomes ALL so the compute PSO sees user data, while keeping
+                // pixel params from overlapping the mesh's register 0.
+                (ps, D3D12_SHADER_VISIBILITY_PIXEL)
+            }));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() && !crate::switch::on("VICTORY_MESH_FALLBACK") {
@@ -640,6 +671,11 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                mesh_fallback: false,
+                fallback_compute_pso: None,
+                fallback_compute_root: None,
+                fallback_graphics_pso: None,
+                fallback_graphics_root: None,
                 pso,
                 root,
                 stages: bound,
@@ -680,6 +716,57 @@ impl HostPipeline {
                 &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default()],
                 &state,
             );
+            // Mesh-shader fallback (VICTORY_MESH_FALLBACK=1 on a host without
+            // native mesh shaders): build a compute pipeline that runs the mesh
+            // program's vertex/primitive generation into a UAV buffer, plus a
+            // graphics pipeline whose synthetic vertex shader reads that buffer
+            // by SV_VertexID, reusing the title's pixel shader and graphics
+            // state. On hosts that do support mesh shaders (or with the switch
+            // off) the native mesh path below is taken instead.
+            if crate::switch::on("VICTORY_MESH_FALLBACK") && !host.mesh_shaders() {
+                let mesh_outs: Option<Vec<victory_shader::emit::MeshFallbackOut>> =
+                    mesh.as_ref()
+                        .and_then(|s| s.translated())
+                        .map(|t| t.host.mesh_fallback_out.clone())
+                        .flatten();
+                match mesh_pipeline_fallback(
+                    &host.device,
+                    &root,
+                    code(0),
+                    code(1),
+                    g,
+                    depth_bounds,
+                    &name,
+                    mesh_outs.as_deref(),
+                ) {
+                    Ok((compute_pso, graphics_pso)) => {
+                        tracing::info!(?shaders, "host mesh pipeline (fallback)");
+                        crate::host::name(&graphics_pso, || format!("{shaders:?}"));
+                        return Some(HostPipeline {
+                            compute: false,
+                            mesh: true,
+                            mesh_fallback: true,
+                            fallback_compute_pso: Some(compute_pso),
+                            fallback_compute_root: None,
+                            fallback_graphics_pso: Some(graphics_pso.clone()),
+                            fallback_graphics_root: None,
+                            pso: graphics_pso,
+                            root,
+                            stages: bound,
+                            name: format!("{shaders:?}"),
+                            slots: 0,
+                            inputs: Vec::new(),
+                            rects: false,
+                            state: String::new(),
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host mesh fallback pipeline refused");
+                        host.log_messages();
+                        return None;
+                    }
+                }
+            }
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -693,6 +780,11 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                mesh_fallback: false,
+                fallback_compute_pso: None,
+                fallback_compute_root: None,
+                fallback_graphics_pso: None,
+                fallback_graphics_root: None,
                 pso,
                 root,
                 stages: bound,
@@ -809,6 +901,11 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            mesh_fallback: false,
+            fallback_compute_pso: None,
+            fallback_compute_root: None,
+            fallback_graphics_pso: None,
+            fallback_graphics_root: None,
             pso,
             root,
             stages: bound,
@@ -1010,6 +1107,160 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// A mesh-shader fallback pipeline pair for hosts without native mesh
+/// shaders: a compute pipeline that runs the mesh program's vertex and
+/// primitive generation into a UAV buffer, plus a graphics pipeline whose
+/// synthetic vertex shader reads that buffer by `SV_VertexID` together with
+/// the title's pixel shader. Both share the supplied root signature and
+/// graphics state.
+///
+/// The compute side is lowered from the mesh shader's translated program
+/// (see `victory_shader::emit`); the graphics side reuses the title's
+/// pixel shader. Returns the compute pipeline state first and the graphics
+/// pipeline state second.
+pub(crate) fn mesh_pipeline_fallback(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    ms: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    g: &GraphicsState,
+    depth_bounds: bool,
+    name: &str,
+    outs: Option<&[victory_shader::emit::MeshFallbackOut]>,
+) -> windows::core::Result<(ID3D12PipelineState, ID3D12PipelineState)> {
+    // Pass 2 of docs/mesh-compute-emission-plan.md emits `ms` as a `cs_6_6`
+    // compute shader with the same root signature plus the fallback UAV as
+    // root UAV `victory_shader::emit::shader::MESH_FALLBACK_UAV_SLOT`. Build
+    // a compute pipeline from it. `root` already carries that root UAV (the
+    // mesh translation adds it); nothing else changes.
+    let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: ms,
+        ..Default::default()
+    };
+    // SAFETY: description points at live `root`/`ms`.
+    let compute_pso = match unsafe { device.CreateComputePipelineState(&cs_desc) } {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "host mesh fallback: compute PSO refused");
+            return Err(e);
+        }
+    };
+
+    // Graphics pipeline: synthetic vertex shader reading generated vertices
+    // by `SV_VertexID` from the fallback buffer + the title's pixel shader,
+    // same `GraphicsState`. (The draw routing in `draw.rs` supplies the
+    // fallback buffer binding + indexed-indirect args; see Pass 6.)
+    let vs_bytes = match synthetic_mesh_fallback_vs(outs) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "host mesh fallback: synthetic VS compile refused");
+            return Err(e);
+        }
+    };
+    let vs_code = D3D12_SHADER_BYTECODE {
+        pShaderBytecode: vs_bytes.as_ptr().cast(),
+        BytecodeLength: vs_bytes.len(),
+    };
+    let targets = g.targets;
+    let mut gdesc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        VS: vs_code,
+        PS: ps,
+        BlendState: host_blend(&g.blend, &g.targets),
+        SampleMask: g.sample_mask,
+        RasterizerState: g.rasterizer,
+        DepthStencilState: g.depth,
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: targets.NumRenderTargets,
+        RTVFormats: targets.RTFormats,
+        DSVFormat: g.depth_format,
+        SampleDesc: g.samples,
+        ..Default::default()
+    };
+    if depth_bounds {
+        // Depth-bounds test has no classic-desc field; the classic path
+        // already degrades, keep parity (non-bounds PSO).
+        gdesc.DepthStencilState = g.depth;
+    }
+    // SAFETY: description points at live data; `vs` outlives the call.
+    let graphics_pso = match unsafe { device.CreateGraphicsPipelineState(&gdesc) } {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(error = %e, "host mesh fallback: graphics PSO refused");
+            return Err(e);
+        }
+    };
+    let _ = (name, depth_bounds);
+    Ok((compute_pso, graphics_pso))
+}
+
+/// Synthetic vertex shader for the mesh fallback: reads a generated vertex
+/// (SV_Position + attributes) from the fallback UAV by `SV_VertexID`.
+/// `bind_fallback_graphics` binds the output buffer. Register `u0`, space 1
+/// matches `MESH_FALLBACK_UAV_SLOT` in [`victory_shader::emit::shader`].
+// (removed dead helper) placeholder:
+
+
+fn synthetic_mesh_fallback_hlsl(
+    outs: Option<&[victory_shader::emit::MeshFallbackOut]>,
+) -> String {
+    let outs: &[victory_shader::emit::MeshFallbackOut] = outs.unwrap_or(&[]);
+    let stride: u32 = outs.iter().map(|o| u32::from(o.cols)).sum::<u32>().max(4);
+    let mut struct_s = String::from("struct VOut {\n    float4 pos : SV_POSITION;\n");
+    let mut assigns = String::new();
+    let mut cum: u32 = 0;
+    let mut attr = 0u32;
+    let mut wrote_pos = false;
+    for o in outs {
+        let start = cum + u32::from(o.col);
+        cum += u32::from(o.cols);
+        let fs: Vec<String> = (0..u32::from(o.cols))
+            .map(|k| format!("asfloat(Buf.Load((base + {}) * 4u))", start + k))
+            .collect();
+        if o.kind == 3 && !wrote_pos {
+            wrote_pos = true;
+            assigns.push_str(&format!("o.pos = float4({});\n", fs.join(", ")));
+        } else if o.kind != 3 {
+            let n = u32::from(o.cols);
+            let (ty, init) = if n == 2 {
+                ("float2", format!("float2({},{})", fs[0], fs[1]))
+            } else if n == 3 {
+                ("float3", format!("float3({},{},{})", fs[0], fs[1], fs[2]))
+            } else {
+                ("float4", format!("float4({},{},{},{})", fs[0], fs[1], fs[2], fs[3]))
+            };
+            struct_s.push_str(&format!("    {ty} tc{attr} : TEXCOORD{attr};\n"));
+            assigns.push_str(&format!("o.tc{attr} = {init};\n"));
+            attr += 1;
+        }
+    }
+    format!(
+        "RWByteAddressBuffer Buf : register(u0, space1);\n{struct_s}\n    VOut main(uint vid : SV_VertexID) {{\n        VOut o;\n        uint base = 4u + vid * {stride}u;\n{assigns}        return o;\n    }}\n"
+    )
+}
+
+fn synthetic_mesh_fallback_vs(
+    outs: Option<&[victory_shader::emit::MeshFallbackOut]>,
+) -> windows::core::Result<Vec<u8>> {
+    // Compile via dxc.exe (Windows SDK) to vs_6_0, which supports `space`
+    // and matches the title's SM 6.x pixel shaders.
+    use std::process::Command;
+    let dxc = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe";
+    let src_path = r"C:\Users\Autumn\AppData\Local\Temp\opencode\synth_vs.hlsl";
+    let out_path = r"C:\Users\Autumn\AppData\Local\Temp\opencode\synth_vs.cso";
+    let hlsl = synthetic_mesh_fallback_hlsl(outs);
+    std::fs::write(src_path, hlsl).map_err(|_| windows::core::Error::empty())?;
+    let status = Command::new(dxc)
+        .args(["-nologo", "-T", "vs_6_0", "-E", "main", "-Fo", out_path, src_path])
+        .status()
+        .map_err(|_| windows::core::Error::empty())?;
+    if !status.success() {
+        return Err(windows::core::Error::empty());
+    }
+    std::fs::read(out_path).map_err(|_| windows::core::Error::empty())
 }
 
 fn root_signature(

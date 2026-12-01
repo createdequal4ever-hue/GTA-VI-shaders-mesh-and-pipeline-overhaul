@@ -13,6 +13,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
+/// Root UAV slot of the mesh-fallback output buffer (`u0` in
+/// [`ROOT_CBV_SPACE`]) the host binds for `VICTORY_MESH_FALLBACK=1`.
+pub const MESH_FALLBACK_UAV_SLOT: u8 = 0;
+
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
@@ -210,6 +214,10 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// Mesh-shader fallback: emit a `cs_6_6` compute shader even though
+    /// `mesh` (limits) is set; mesh intrinsics are not emitted. The fallback
+    /// UAV output buffer is root UAV [`MESH_FALLBACK_UAV_SLOT`].
+    pub mesh_fallback: bool,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -276,6 +284,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_fallback: false,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -580,7 +589,9 @@ impl Shader {
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
-        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        let compute = self.threads.is_some()
+            && (self.mesh.is_none() || self.mesh_fallback)
+            && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
@@ -757,7 +768,8 @@ impl Shader {
             self.m.named_md("dx.resources", vec![r]);
         }
 
-        let graphics = self.threads.is_none() || self.mesh.is_some();
+        // Mesh-fallback compute emits no graphics stage I/O.
+        let graphics = !self.mesh_fallback && (self.threads.is_none() || self.mesh.is_some());
         if graphics {
             // shortcut: every output is declared to depend on every input; the
             // exact sets need a dependence pass. Drivers read this state.
@@ -829,8 +841,9 @@ impl Shader {
             let t = self.m.md_node(t.to_vec());
             match self.mesh {
                 // Mesh state (tag 9): threads, maximum vertices and
-                // primitives, topology, payload bytes.
-                Some(mesh) => {
+                // primitives, topology, payload bytes. Not for
+                // mesh-fallback compute (`cs`, no mesh state).
+                Some(mesh) if !self.mesh_fallback => {
                     props.push(i32c(&mut self, 9));
                     let state = [
                         mesh.max_vertices,
@@ -843,7 +856,8 @@ impl Shader {
                     node.extend(state);
                     props.push(self.m.md_node(node));
                 }
-                None => {
+                // Mesh-fallback compute: `numthreads`, no mesh state.
+                Some(_) | None => {
                     props.push(i32c(&mut self, 4));
                     props.push(t);
                 }
@@ -872,7 +886,7 @@ impl Shader {
         self.m.named_md("dx.valver", vec![version]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
         let (name, kind) = match (self.threads, self.pixel) {
-            _ if self.mesh.is_some() => ("ms", 13u32),
+            _ if self.mesh.is_some() && !self.mesh_fallback => ("ms", 13u32),
             _ if self.geometry.is_some() => ("gs", 2),
             (Some(_), _) => ("cs", 5u32),
             (None, true) => ("ps", 0),
@@ -932,20 +946,27 @@ impl Shader {
             features |= 0x1000_0000;
         }
         let sfi0 = features.to_le_bytes();
-        let isg1 = container::signature(&self.inputs, true);
-        let osg1 = container::signature(&self.outputs, false);
+        // Mesh-fallback compute emits no graphics signatures/PSV outputs.
+        let empty_sig: &[SigElement] = &[];
+        let isg1 = container::signature(if self.mesh_fallback { empty_sig } else { &self.inputs }, true);
+        let osg1 = container::signature(if self.mesh_fallback { empty_sig } else { &self.outputs }, false);
         let flag = if self.pixel {
             self.outputs.iter().any(|o| (17..=19).contains(&o.kind))
         } else {
             self.outputs.iter().any(|o| o.kind == 3)
         };
+        let (psv_inputs, psv_outputs, psv_prims) = if self.mesh_fallback {
+            (empty_sig, empty_sig, empty_sig)
+        } else {
+            (&self.inputs[..], &self.outputs[..], &self.prims[..])
+        };
         let psv0 = container::psv(&Psv {
             stage: kind as u8,
             flag: flag && self.threads.is_none(),
-            inputs: &self.inputs,
-            outputs: &self.outputs,
-            prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            inputs: psv_inputs,
+            outputs: psv_outputs,
+            prims: psv_prims,
+            mesh: if self.mesh_fallback { None } else { self.mesh.map(|m| (m, self.lds_dwords * 4)) },
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
@@ -955,7 +976,7 @@ impl Shader {
         let psg1 = container::signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
-        if self.mesh.is_some() {
+        if self.mesh.is_some() && !self.mesh_fallback {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);

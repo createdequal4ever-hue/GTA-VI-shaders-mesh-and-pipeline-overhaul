@@ -280,6 +280,29 @@ pub enum StageIo {
     },
     Cs(ComputeIo),
     Ms(MeshIo),
+    /// A mesh program lowered as compute (`VICTORY_MESH_FALLBACK=1`): the
+    /// same [`MeshIo`] limits, but vertex/primitive exports become UAV
+    /// stores into the mesh-fallback output buffer (see
+    /// `docs/mesh-compute-emission-plan.md`). The program still runs as a
+    /// mesh-stage translation internally, but emits a `cs_6_6` compute
+    /// shader; `max_vertices`/`max_primitives` and the outputs stride
+    /// survive for buffer sizing and store offsets.
+    MsFallback(MeshIo),
+}
+
+impl StageIo {
+    /// The mesh program's I/O, for `Ms` or `MsFallback`.
+    pub fn mesh(&self) -> Option<&MeshIo> {
+        match self {
+            StageIo::Ms(ms) | StageIo::MsFallback(ms) => Some(ms),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a mesh program lowered as compute.
+    pub fn is_mesh_fallback(&self) -> bool {
+        matches!(self, StageIo::MsFallback(_))
+    }
 }
 
 /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
